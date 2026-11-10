@@ -1,14 +1,16 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { BsChevronLeft, BsChevronRight } from "react-icons/bs";
+import { BsBoxArrowUpRight, BsChevronLeft, BsChevronRight } from "react-icons/bs";
 import type { Product } from "@/data/products";
 
 type SimilarProductImageDialogProps = {
   file: File;
   matches: Product[];
   failed: number;
+  stockStatus?: "loading" | "error" | "ready";
   onCancel: () => void;
   onConfirm: () => void;
 };
@@ -38,6 +40,7 @@ export function SimilarProductImageDialog({
   file,
   matches,
   failed,
+  stockStatus = "ready",
   onCancel,
   onConfirm,
 }: SimilarProductImageDialogProps) {
@@ -98,11 +101,22 @@ export function SimilarProductImageDialog({
         {selected ? (
           <figure className="min-w-0">
             <figcaption className="mb-2 text-sm font-semibold">Ya en el catalogo</figcaption>
-            <div key={selected.code} className="image-comparison-match relative flex h-[min(42dvh,24rem)] items-center justify-center border border-neutral-200 bg-neutral-50">
-              <ExistingImage key={selected.image.src} product={selected} />
-            </div>
+            <Link key={selected.code} href={`/admin/stock?cuadro=${encodeURIComponent(selected.code)}`}
+              target="_blank" rel="noopener noreferrer" prefetch={false}
+              aria-label={`Ir a la imagen ${selected.code} (abre otra pestana)`}
+              className="image-comparison-match block border border-neutral-200 bg-neutral-50 transition hover:border-[#7E5E35]">
+              <div className="relative flex h-[min(42dvh,24rem)] items-center justify-center">
+                <ExistingImage key={selected.image.src} product={selected} />
+              </div>
+              <span className="flex min-h-11 items-center justify-center gap-2 border-t border-neutral-200 bg-white px-2 py-2 text-center text-sm font-semibold text-[#654b32]">
+                Ir a la imagen <BsBoxArrowUpRight aria-hidden="true" className="shrink-0" />
+              </span>
+            </Link>
             <div className="mt-2 flex min-h-10 flex-wrap items-center justify-between gap-2">
               <p className="break-all text-sm font-semibold">{selected.code}</p>
+              <span role="status" className={`text-sm font-semibold ${stockStatus !== "ready" ? "text-neutral-500" : selected.available ? "text-emerald-800" : "text-red-800"}`}>
+                {stockStatus === "loading" ? "Consultando stock..." : stockStatus === "error" ? "Stock no disponible" : selected.available ? "Con stock" : "Sin stock"}
+              </span>
               {matches.length > 1 ? (
                 <div className="flex items-center gap-1">
                   <button

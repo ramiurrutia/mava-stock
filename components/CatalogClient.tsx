@@ -2,8 +2,10 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ProductGrid } from "@/components/ProductGrid";
+import { useCatalogOrganization } from "@/components/useCatalogOrganization";
+import { groupProductsByTheme } from "@/data/catalog-organization";
 import { SelectedBar } from "@/components/SelectedBar";
 import {
   useCatalogHighlights,
@@ -70,6 +72,7 @@ function getMeasureUrlValue(
 function getCatalogUrl(
   folderId: ProductFolderId | null,
   measureCode: ProductMeasureCode | null = null,
+  themeKey = "",
 ) {
   const url = new URL(window.location.href);
 
@@ -81,6 +84,8 @@ function getCatalogUrl(
   } else {
     url.searchParams.delete(folderUrlParam);
   }
+  if (folderId && themeKey) url.searchParams.set("tematica", themeKey);
+  else url.searchParams.delete("tematica");
 
   return `${url.pathname}${url.search}${url.hash}`;
 }
@@ -137,6 +142,8 @@ export function CatalogClient({
     {},
   );
   const [search, setSearch] = useState("");
+  const [selectedThemeKey, setSelectedThemeKey] = useState("");
+  const resultsRef = useRef<HTMLDivElement>(null);
   const [dismissedCatalogNotice, setDismissedCatalogNotice] = useState(false);
   const shouldShowCatalogNotice = useSyncExternalStore(
     subscribeCatalogNotice,
@@ -147,6 +154,7 @@ export function CatalogClient({
   const { isAdmin } = useAdminMode();
   const { unavailableProductIds } = useLocalStock();
   const catalogProducts = useCatalogProducts();
+  const { organization, loading: themesLoading, error: themesError, reload: reloadThemes } = useCatalogOrganization();
   const catalogHighlights = useCatalogHighlights();
   const highlightedFolderIds = new Set(catalogHighlights.folderIds);
   const highlightedMeasureCodes = new Set(catalogHighlights.measureCodes);
@@ -174,6 +182,16 @@ export function CatalogClient({
     ),
   );
   const normalizedSearch = search.trim().toLowerCase();
+  const themeSections = activeFolder?.measures.map((measure) => ({
+    measure,
+    groups: groupProductsByTheme(
+      catalogVisibleProducts.filter((product) => product.folderId === activeFolder.id && product.measureCode === measure.code),
+      organization[measure.code],
+    ),
+  })) ?? [];
+  const activeThemeKey = themeSections.some((section) => section.groups.some(
+    (group) => `${section.measure.code}:${group.id}` === selectedThemeKey,
+  )) ? selectedThemeKey : "";
 
   const filteredProductSections = activeFolder
     ? activeFolder.measures
@@ -184,16 +202,23 @@ export function CatalogClient({
               const matchesMeasure = product.measureCode === measure.code;
               const matchesSearch =
                 normalizedSearch.length === 0 ||
+                product.code.toLowerCase().includes(normalizedSearch) ||
                 product.name.toLowerCase().includes(normalizedSearch) ||
-                product.category.toLowerCase().includes(normalizedSearch);
+                product.category.toLowerCase().includes(normalizedSearch) ||
+                Boolean(organization[measure.code]?.themes.some((theme) =>
+                  theme.id === organization[measure.code]?.assignments[product.code] &&
+                  theme.name.toLowerCase().includes(normalizedSearch)));
 
               return matchesFolder && matchesMeasure && matchesSearch;
             }),
           );
+          const groups = groupProductsByTheme(measureProducts, organization[measure.code])
+            .filter((group) => !activeThemeKey || `${measure.code}:${group.id}` === activeThemeKey);
 
           return {
             measure,
-            products: measureProducts,
+            groups,
+            products: groups.flatMap((group) => group.products),
           };
         })
         .filter((section) => section.products.length > 0)
@@ -204,11 +229,22 @@ export function CatalogClient({
   );
 
   useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    // Animate the existing grid without remounting cards or reloading their images.
+    const animation = resultsRef.current?.animate(
+      [{ opacity: 0, transform: "translateY(8px)" }, { opacity: 1, transform: "translateY(0)" }],
+      { duration: 240, easing: "cubic-bezier(0.2, 0.7, 0.3, 1)" },
+    );
+    return () => animation?.cancel();
+  }, [activeThemeKey, selectedFolderId]);
+
+  useEffect(() => {
     function syncFolderFromUrl() {
       const route = getCatalogRouteFromUrl();
 
       setSelectedFolderId(route.folderId);
       setSelectedMeasureCode(route.measureCode);
+      setSelectedThemeKey(route.folderId ? new URLSearchParams(window.location.search).get("tematica") ?? "" : "");
       setSearch("");
     }
 
@@ -308,6 +344,7 @@ export function CatalogClient({
   }
 
   function selectFolder(folderId: ProductFolderId) {
+    setSelectedThemeKey("");
     setSelectedFolderId(folderId);
     setSelectedMeasureCode(null);
     setSearch("");
@@ -318,6 +355,7 @@ export function CatalogClient({
     folderId: ProductFolderId,
     measureCode: ProductMeasureCode,
   ) {
+    setSelectedThemeKey("");
     setSelectedFolderId(folderId);
     setSelectedMeasureCode(measureCode);
     setSearch("");
@@ -325,10 +363,18 @@ export function CatalogClient({
   }
 
   function returnToSizes() {
+    setSelectedThemeKey("");
     setSelectedFolderId(null);
     setSelectedMeasureCode(null);
     setSearch("");
     window.history.replaceState(null, "", getCatalogUrl(null));
+  }
+
+  function selectTheme(themeKey: string) {
+    setSelectedThemeKey(themeKey);
+    setSelectedMeasureCode(null);
+    window.history.pushState(null, "", getCatalogUrl(selectedFolderId, null, themeKey));
+    document.getElementById("catalog-filters")?.scrollIntoView({ block: "start" });
   }
 
   function closeCatalogNotice() {
@@ -532,7 +578,7 @@ export function CatalogClient({
             className="catalog-panel"
             aria-label={`Cuadros ${activeFolder.label}`}
           >
-            <div className="mb-4 grid gap-3 sm:grid-cols-[auto_1fr] sm:items-center">
+            <header id="catalog-filters" aria-label="Filtros del catalogo" className="sticky top-0 z-30 mb-5 grid gap-3 border-b border-neutral-300 bg-[#f6f5f2] py-3 sm:grid-cols-[auto_1fr] sm:items-end">
               <button
                 type="button"
                 onClick={returnToSizes}
@@ -540,15 +586,47 @@ export function CatalogClient({
               >
                 ← Volver a tamaños
               </button>
-            </div>
+              <div className="min-w-0">
+                <label className="grid min-w-0 gap-1 text-sm font-semibold text-neutral-700">
+                  Buscar cuadros
+                  <input type="search" value={search} onChange={(event) => setSearch(event.target.value)}
+                    placeholder="Nombre, código o temática"
+                    className="h-11 w-full min-w-0 rounded border border-neutral-300 bg-white px-3 text-base font-normal text-neutral-950 focus:border-[#7E5E35] focus:outline-2 focus:outline-[#7E5E35]" />
+                </label>
+              </div>
+              <div role="group" aria-label="Temáticas" className="flex min-w-0 gap-2 overflow-x-auto pb-1 sm:col-span-2">
+                {[{ key: "", name: "Todas", count: themeSections.reduce((sum, section) => sum + section.groups.reduce((total, group) => total + group.products.length, 0), 0) },
+                  ...themeSections.flatMap((section) => section.groups.map((group) => ({
+                    key: `${section.measure.code}:${group.id}`,
+                    name: `${group.name}${activeFolder.measures.length > 1 ? ` · ${section.measure.label}` : ""}`,
+                    count: group.products.length,
+                  }))),
+                ].map((theme) => (
+                  <button key={theme.key} type="button" aria-pressed={activeThemeKey === theme.key}
+                    disabled={themesLoading || Boolean(themesError)}
+                    onClick={() => selectTheme(theme.key)}
+                    className={`inline-flex min-h-11 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border px-4 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7E5E35] disabled:opacity-60 ${activeThemeKey === theme.key ? "border-[#7E5E35] bg-[#7E5E35] text-white" : "border-neutral-300 bg-white text-neutral-700 hover:border-[#7E5E35] hover:text-[#5F4627]"}`}>
+                    {theme.name}<span className="font-normal opacity-75">{theme.count}</span>
+                  </button>
+                ))}
+              </div>
+              <p role="status" className="text-sm text-neutral-600 sm:col-span-2">{themesLoading ? "Cargando temáticas..." : `${filteredProductCount} cuadros disponibles`}</p>
+              {themesError ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red-800 sm:col-span-2">
+                  <span>No se pudieron cargar las temáticas.</span>
+                  <button type="button" onClick={reloadThemes} className="font-semibold underline">Reintentar</button>
+                </div>
+              ) : null}
+            </header>
 
+            <div ref={resultsRef} data-catalog-results>
             {filteredProductCount > 0 ? (
               <div className="grid gap-8 pb-24">
                 {filteredProductSections.map((section) => (
                   <section
                     key={section.measure.code}
                     id={getMeasureSectionId(section.measure.code)}
-                    className="pt-2 first:pt-0"
+                    className="scroll-mt-72 pt-2 first:pt-0 sm:scroll-mt-40"
                     aria-labelledby={`${section.measure.code.toLowerCase()}-section-title`}
                   >
                     {activeFolder.measures.length > 1 ? (
@@ -575,14 +653,22 @@ export function CatalogClient({
                         ) : null}
                       </div>
                     ) : null}
-                    <ProductGrid
-                      products={section.products}
-                      bestSellerCodes={highlightedProductCodes}
-                      selectedIds={visibleSelectedIds}
-                      selectedPriceIds={visibleSelectedPriceIds}
-                      onToggle={toggleProduct}
-                      onPriceToggle={toggleProductPrice}
-                    />
+                    {section.groups.map((group) => (
+                      <section key={group.id} aria-label={`${section.measure.label}: ${group.name}`} className="mb-6 last:mb-0">
+                        <div className="mb-3 flex items-center gap-3 border-b border-neutral-300 pb-2">
+                          <h3 className="min-w-0 break-words text-lg font-semibold text-[#5F4627]">{group.name}</h3>
+                          <span className="shrink-0 text-sm text-neutral-500">{group.products.length}</span>
+                        </div>
+                        <ProductGrid
+                          products={group.products}
+                          bestSellerCodes={highlightedProductCodes}
+                          selectedIds={visibleSelectedIds}
+                          selectedPriceIds={visibleSelectedPriceIds}
+                          onToggle={toggleProduct}
+                          onPriceToggle={toggleProductPrice}
+                        />
+                      </section>
+                    ))}
                   </section>
                 ))}
               </div>
@@ -605,6 +691,7 @@ export function CatalogClient({
                 ) : null}
               </section>
             )}
+            </div>
           </section>
         )}
 

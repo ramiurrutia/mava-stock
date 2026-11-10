@@ -3,8 +3,9 @@
 import {
   closestCenter,
   DndContext,
+  DragOverlay,
   KeyboardSensor,
-  PointerSensor,
+  MouseSensor,
   TouchSensor,
   useSensor,
   useSensors,
@@ -19,11 +20,17 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import Link from "next/link";
-import type { CSSProperties } from "react";
+import Image from "next/image";
+import { usePathname, useSearchParams } from "next/navigation";
+import type { CSSProperties, ReactNode } from "react";
+import { AdminNavigation } from "./AdminNavigation";
 import { useEffect, useRef, useState } from "react";
 import { FramePreview } from "@/components/FramePreview";
+import { AdminThemeControls } from "@/components/AdminThemeControls";
+import { useCatalogOrganization } from "@/components/useCatalogOrganization";
+import { emptyMeasureOrganization, groupProductsByTheme, moveProductBlock } from "@/data/catalog-organization";
 import { BulkStockConfirmDialog } from "@/components/BulkStockConfirmDialog";
-import { checkSimilarProductImage } from "@/components/checkSimilarProductImage";
+import { createImageReviewSession } from "@/components/imageReviewSession";
 import { SimilarProductImageDialog } from "@/components/SimilarProductImageDialog";
 import {
   notifyCatalogProductsChanged,
@@ -60,10 +67,12 @@ import type { CatalogHighlightTargetType } from "@/lib/catalogHighlights";
 import {
   BsArchive,
   BsArrowsMove,
+  BsArrowCounterclockwise,
   BsCheckLg,
   BsFolder2Open,
   BsStar,
   BsStarFill,
+  BsPlusLg,
 } from "react-icons/bs";
 
 const allStockStates = "todos";
@@ -71,7 +80,7 @@ const allFolders = "todas";
 const adminScrollPositionKey = "mava-admin-scroll-position";
 const recentlyAddedProductCodeKey = "mava-recently-added-product-code";
 const recentlyAddedDurationMs = 24 * 60 * 60 * 1000;
-type AdminView = "stock" | "pedidos";
+type AdminView = "stock" | "pedidos" | "catalogo";
 type NewProductPriceMode = "base" | "blanco" | "arpillera" | "ambos";
 type BulkStockTarget =
   | `folder:${ProductFolderId}`
@@ -209,7 +218,11 @@ function writeRecentlyAddedProductCode(code: string) {
   );
 }
 
-export function AdminClient() {
+export function AdminClient({ children }: { children: ReactNode }) {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const focusedProductCode = pathname === "/admin/stock" ? searchParams.get("cuadro")?.trim().toUpperCase() ?? "" : "";
+  const adminView: AdminView = pathname === "/admin/pedidos" ? "pedidos" : pathname === "/admin/catalogo" ? "catalogo" : "stock";
   const { checkingAdmin, isAdmin, loginAdmin, logoutAdmin } = useAdminMode();
   const {
     deductOrderStock,
@@ -227,15 +240,17 @@ export function AdminClient() {
     deletingOrderId,
     orders,
     ordersError,
+    ordersLoading,
     updateOrderStatus,
     updatingOrderId,
-  } = useFinishedOrders();
+  } = useFinishedOrders(isAdmin && adminView === "pedidos");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [stockState, setStockState] = useState(allStockStates);
   const [folder, setFolder] = useState(allFolders);
-  const [adminView, setAdminView] = useState<AdminView>("stock");
+  const [orderSearch, setOrderSearch] = useState("");
+  const [orderStatus, setOrderStatus] = useState("todos");
   const [actionError, setActionError] = useState("");
   const [stockSaving, setStockSaving] = useState(false);
   const [stockingOrderId, setStockingOrderId] = useState("");
@@ -253,6 +268,8 @@ export function AdminClient() {
   const [addingProduct, setAddingProduct] = useState(false);
   const [imageCheckMessage, setImageCheckMessage] = useState("");
   const imageCheckController = useRef<AbortController | null>(null);
+  const [imageReview] = useState(createImageReviewSession);
+  useEffect(() => () => imageReview.cancel(), [imageReview, addProductOpen, adminView, isAdmin]);
   const resolveImageComparison = useRef<((confirmed: boolean) => void) | null>(null);
   const [imageComparison, setImageComparison] = useState<{
     file: File;
@@ -265,7 +282,12 @@ export function AdminClient() {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [editingProductCode, setEditingProductCode] = useState("");
   const [orderMode, setOrderMode] = useState(false);
+  const [selectedOrderCodes, setSelectedOrderCodes] = useState<string[]>([]);
+  const [draggedProducts, setDraggedProducts] = useState<Product[]>([]);
+  const themes = useCatalogOrganization(isAdmin);
   const [orderingProducts, setOrderingProducts] = useState<Product[]>([]);
+  const [productOrderHistory, setProductOrderHistory] = useState<Product[][]>([]);
+  const initialOrderCodes = useRef<string[]>([]);
   const [productOrderDirty, setProductOrderDirty] = useState(false);
   const [savingProductOrder, setSavingProductOrder] = useState(false);
   const [highlightOverrides, setHighlightOverrides] = useState<
@@ -300,12 +322,17 @@ export function AdminClient() {
     visibleCatalogProducts,
     unavailableProductIds,
   );
-  const activeFolder = productFolders.find((item) => item.id === folder);
   const normalizedSearch = search.trim().toLowerCase();
   const availableCount = productsWithLocalStock.filter(
     (product) => product.available,
   ).length;
   const unavailableCount = productsWithLocalStock.length - availableCount;
+  const filteredOrders = orders.filter((order) => {
+    const query = orderSearch.trim().toLowerCase();
+    return (orderStatus === "todos" || order.status === orderStatus) &&
+      [order.id, order.customerName, order.businessName, order.whatsapp, ...order.items.map((item) => item.code)]
+        .some((value) => value.toLowerCase().includes(query));
+  });
   const selectedBulkStockProducts = productsWithLocalStock.filter((product) => {
     if (!product.available) {
       return false;
@@ -319,6 +346,7 @@ export function AdminClient() {
   });
   const filteredProducts = orderProductsByManualOrder(
     productsWithLocalStock.filter((product) => {
+      if (focusedProductCode) return product.code.toUpperCase() === focusedProductCode;
       const matchesSearch =
         normalizedSearch.length === 0 ||
         product.code.toLowerCase().includes(normalizedSearch) ||
@@ -348,7 +376,7 @@ export function AdminClient() {
       .filter((section) => section.products.length > 0),
   );
   const dragSensors = useSensors(
-    useSensor(PointerSensor, {
+    useSensor(MouseSensor, {
       activationConstraint: {
         distance: 6,
       },
@@ -375,7 +403,7 @@ export function AdminClient() {
 
     try {
       storedPosition = Number(
-        window.sessionStorage.getItem(adminScrollPositionKey),
+        window.sessionStorage.getItem(`${adminScrollPositionKey}:${pathname}`),
       );
     } catch {
       return;
@@ -411,7 +439,7 @@ export function AdminClient() {
         window.clearTimeout(timeoutId);
       }
     };
-  }, [isAdmin]);
+  }, [isAdmin, pathname]);
 
   useEffect(() => {
     if (!isAdmin) {
@@ -425,7 +453,7 @@ export function AdminClient() {
 
       try {
         window.sessionStorage.setItem(
-          adminScrollPositionKey,
+          `${adminScrollPositionKey}:${pathname}`,
           String(window.scrollY),
         );
       } catch {
@@ -454,7 +482,7 @@ export function AdminClient() {
 
       saveScrollPosition();
     };
-  }, [isAdmin]);
+  }, [isAdmin, pathname]);
 
   useEffect(() => {
     const timeoutId = window.setTimeout(() => {
@@ -590,6 +618,24 @@ export function AdminClient() {
     }
   }
 
+  function prepareImageReview(file: File | null) {
+    imageReview.cancel();
+    setImageCheckMessage("");
+    if (!file) return;
+    setImageCheckMessage("Buscando imagenes similares...");
+    void imageReview.review(file, visibleCatalogProducts, (checked, total) => {
+      setImageCheckMessage(`Revisando imagenes: ${checked} de ${total}`);
+    }).then((result) => {
+      if (!imageReview.isCurrent(file) || imageCheckController.current) return;
+      setImageCheckMessage(result.failed
+        ? "Revision incompleta. Se volvera a revisar al guardar."
+        : `Revision lista: ${result.matches.length} coincidencias.`);
+    }).catch((error: unknown) => {
+      if (!imageReview.isCurrent(file) || imageCheckController.current) return;
+      setImageCheckMessage(error instanceof Error ? error.message : "No se pudo completar la revision.");
+    });
+  }
+
   async function handleAddProduct(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (imageCheckController.current) return;
@@ -597,21 +643,23 @@ export function AdminClient() {
     const formData = new FormData(form);
     const controller = new AbortController();
     imageCheckController.current = controller;
+    const cancelReview = () => imageReview.cancel();
+    controller.signal.addEventListener("abort", cancelReview, { once: true });
 
     setActionError("");
     setAddProductMessage("");
     setAddingProduct(true);
 
     try {
-      const file = formData.get("image");
+      const imageInput = form.elements.namedItem("image");
+      const file = imageInput instanceof HTMLInputElement ? imageInput.files?.[0] : formData.get("image");
       if (!(file instanceof File) || !file.size) {
         throw new Error("Selecciona una imagen para agregar el item.");
       }
       setImageCheckMessage("Buscando imagenes similares...");
-      const { matches, failed } = await checkSimilarProductImage(
+      const { matches, failed } = await imageReview.review(
         file,
         visibleCatalogProducts,
-        controller.signal,
         (checked, total) => setImageCheckMessage(`Revisando imagenes: ${checked} de ${total}`),
       );
       if (!form.isConnected || controller.signal.aborted) return;
@@ -669,6 +717,7 @@ export function AdminClient() {
         error instanceof Error ? error.message : "No se pudo agregar el item",
       );
     } finally {
+      controller.signal.removeEventListener("abort", cancelReview);
       imageCheckController.current = null;
       setImageCheckMessage("");
       setAddingProduct(false);
@@ -777,6 +826,10 @@ export function AdminClient() {
     );
 
     setOrderingProducts(completeMeasureProducts);
+    setProductOrderHistory([]);
+    initialOrderCodes.current = completeMeasureProducts.map((product) => product.code);
+    setSelectedOrderCodes([]);
+    themes.reload();
     setProductOrderDirty(false);
     setOrderMode(true);
     setActionError("");
@@ -849,6 +902,7 @@ export function AdminClient() {
   }
 
   function cancelProductOrderMode() {
+    if (savingProductOrder || themes.saving) return;
     if (
       productOrderDirty &&
       !window.confirm(
@@ -861,9 +915,33 @@ export function AdminClient() {
     setProductOrderDirty(false);
     setOrderMode(false);
     setOrderingProducts([]);
+    setSelectedOrderCodes([]);
+    setProductOrderHistory([]);
+  }
+
+  function applyProductOrder(next: Product[]) {
+    if (savingProductOrder || next.every((product, index) => product.code === orderingProducts[index]?.code)) return;
+    setProductOrderHistory((history) => [...history, orderingProducts]);
+    setOrderingProducts(next);
+    setProductOrderDirty(next.some((product, index) => product.code !== initialOrderCodes.current[index]));
+  }
+
+  function undoProductOrder() {
+    const previous = productOrderHistory.at(-1);
+    if (!previous || savingProductOrder || draggedProducts.length > 0) return;
+    setOrderingProducts(previous);
+    setProductOrderHistory((history) => history.slice(0, -1));
+    setProductOrderDirty(previous.some((product, index) => product.code !== initialOrderCodes.current[index]));
+  }
+
+  function moveSelectedGroup(measure: ProductMeasureCode, position: number) {
+    if (savingProductOrder) return;
+    applyProductOrder(moveProductBlock(orderingProducts, measure, selectedOrderCodes, position));
   }
 
   function handleProductDragEnd(event: DragEndEvent) {
+    setDraggedProducts([]);
+    if (savingProductOrder) return;
     const { active, over } = event;
     const activeCode = String(active.id);
     const overCode = over ? String(over.id) : "";
@@ -898,8 +976,14 @@ export function AdminClient() {
       return;
     }
 
-    setOrderingProducts(arrayMove(orderingProducts, oldIndex, newIndex));
-    setProductOrderDirty(true);
+    if (selectedOrderCodes.includes(activeCode)) {
+      if (selectedOrderCodes.includes(overCode)) return;
+      const remaining = orderingProducts.filter((product) => product.measureCode === activeProduct.measureCode && !selectedOrderCodes.includes(product.code));
+      moveSelectedGroup(activeProduct.measureCode, remaining.findIndex((product) => product.code === overCode) + 1);
+      return;
+    }
+
+    applyProductOrder(arrayMove(orderingProducts, oldIndex, newIndex));
   }
 
   async function handleSaveProductOrder() {
@@ -929,6 +1013,7 @@ export function AdminClient() {
       setProductOrderDirty(false);
       setOrderMode(false);
       setOrderingProducts([]);
+      setProductOrderHistory([]);
     } catch (error) {
       setActionError(
         error instanceof Error ? error.message : "No se pudo guardar el orden",
@@ -953,11 +1038,12 @@ export function AdminClient() {
   }
 
   return (
-    <main className="min-h-screen bg-[#f6f5f2] px-4 py-6 text-neutral-950">
+    <main className={`admin-dashboard ${isAdmin ? "admin-dashboard-layout" : "py-6"}`}>
       {imageComparison ? (
         <SimilarProductImageDialog
           file={imageComparison.file}
-          matches={imageComparison.matches}
+          matches={applyLocalStock(imageComparison.matches, unavailableProductIds)}
+          stockStatus={stockError ? "error" : stockLoading ? "loading" : "ready"}
           failed={imageComparison.failed}
           onCancel={() => resolveImageComparison.current?.(false)}
           onConfirm={() => resolveImageComparison.current?.(true)}
@@ -971,52 +1057,24 @@ export function AdminClient() {
           onConfirm={confirmBulkStock}
         />
       ) : null}
-      <section
-        className={`mx-auto w-full border border-neutral-200 bg-white p-5 shadow-sm ${
-          isAdmin ? "max-w-7xl" : "max-w-md"
-        }`}
-      >
-        <div className="flex flex-col justify-between gap-3 border-b border-neutral-200 pb-4 sm:flex-row sm:items-start">
-          <div>
-            <p className="text-xs font-semibold uppercase text-neutral-500">
-              Mava Cuadros
-            </p>
-            <h1 className="mt-1 text-2xl font-semibold tracking-tight">
-              Acceso admin
-            </h1>
-          </div>
-
-          {isAdmin ? (
-            <div className="flex gap-2">
-              <Link
-                href="/"
-                className="border border-neutral-300 bg-white px-4 py-2 text-sm font-semibold text-neutral-700 transition hover:border-neutral-950 hover:text-neutral-950"
-              >
-                Catalogo
-              </Link>
-              <button
-                type="button"
-                onClick={logoutAdmin}
-                className="border border-neutral-300 bg-white px-4 py-2 text-sm font-semibold text-neutral-700 transition hover:border-neutral-950 hover:text-neutral-950"
-              >
-                Cerrar admin
-              </button>
-            </div>
-          ) : null}
-        </div>
-
+      {isAdmin ? <AdminNavigation active={adminView} orderDirty={productOrderDirty} onLogout={() => {
+        if (productOrderDirty && !window.confirm("Hay cambios de orden sin guardar. Queres cerrar sesion?")) return;
+        logoutAdmin();
+      }} /> : null}
+      <section className={isAdmin ? "admin-content" : "admin-login"}>
+        {!isAdmin ? <><Image src="/mava-logo.png" alt="MAVA Cuadros" width={861} height={610} className="admin-logo" priority /><h1>Acceso admin</h1></> : null}
         {checkingAdmin ? (
           <AdminLoadingState />
         ) : isAdmin ? (
-          <div className="mt-5 space-y-5">
-            <div className="border border-[#7E5E35] bg-[#7E5E35]/10 p-3">
-              <p className="text-sm font-semibold text-[#5F4627]">
-                Modo admin activo en este navegador.
-              </p>
-              <p className="mt-1 text-sm leading-6 text-neutral-600">
-                Podes imprimir, terminar pedidos y administrar el stock manual.
-              </p>
-            </div>
+          <div className="space-y-5">
+            <header className="admin-page-heading">
+              <div><p className="admin-eyebrow">MAVA / Administracion</p>
+                <h1>{adminView === "stock" ? "Inventario" : adminView === "pedidos" ? "Pedidos" : "Catalogo"}</h1>
+              </div>
+              {adminView === "stock" ? <button type="button" className="admin-button admin-button-primary"
+                disabled={orderMode || addingProduct} onClick={() => setAddProductOpen(true)}><BsPlusLg /> Nuevo cuadro</button> : null}
+              {adminView === "catalogo" ? <Link href="/" target="_blank" className="admin-button">Ver catalogo publico</Link> : null}
+            </header>
 
             {actionError ? (
               <div className="border border-red-200 bg-red-50 p-3">
@@ -1045,44 +1103,22 @@ export function AdminClient() {
               </div>
             ) : null}
 
-            {stockError ? <p role="alert" className="text-sm text-red-700">{stockError}</p> : null}
-            <div className="grid gap-3 md:grid-cols-4">
+            {stockError && adminView === "stock" ? <p role="alert" className="admin-notice admin-notice-error">{stockError}</p> : null}
+            {adminView === "stock" ? <div className="admin-summary">
+              <SummaryBox label="Cuadros" value={productsWithLocalStock.length} />
               <SummaryBox label="En stock" value={availableCount} />
               <SummaryBox label="Sin stock" value={unavailableCount} />
-              <SummaryBox label="Total" value={productsWithLocalStock.length} />
               <SummaryBox label="Unidades" value={productsWithLocalStock.reduce((total, product) => total + (stockQuantities[product.id] ?? (product.available ? 1 : 0)), 0)} />
-            </div>
-
-            <div className="flex flex-wrap gap-2 border-b border-neutral-200 pb-4">
-              {[
-                ["stock", "Ver stock"],
-                ["pedidos", "Ver pedidos"],
-              ].map(([id, label]) => {
-                const active = adminView === id;
-
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setAdminView(id as AdminView)}
-                    className={`h-11 border px-4 text-sm font-semibold transition ${
-                      active
-                        ? "border-neutral-950 bg-neutral-950 text-white"
-                        : "border-neutral-300 bg-white text-neutral-700 hover:border-neutral-950"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
+            </div> : null}
+            <div className="admin-route-slot">{children}</div>
+            <div className="admin-view space-y-5">
 
             {adminView === "stock" ? (
               <>
                 <AddProductPanel
                   adding={addingProduct}
                   comparing={imageComparison !== null}
-                  onCancelImageCheck={imageCheckMessage && imageCheckMessage !== "Subiendo imagen..."
+                  onCancelImageCheck={addingProduct && imageCheckMessage && imageCheckMessage !== "Subiendo imagen..."
                     ? () => imageCheckController.current?.abort()
                     : undefined}
                   message={imageCheckMessage || actionError || addProductMessage}
@@ -1091,6 +1127,7 @@ export function AdminClient() {
                   onOpenChange={setAddProductOpen}
                   onPriceModeChange={setNewProductPriceMode}
                   onSubmit={handleAddProduct}
+                  onImageChange={prepareImageReview}
                   open={addProductOpen}
                   priceMode={newProductPriceMode}
                 />
@@ -1105,15 +1142,12 @@ export function AdminClient() {
                   />
                 ) : null}
 
-                <div className="border border-red-200 bg-red-50 p-3">
+                <details className="admin-bulk">
+                  <summary>Acciones masivas de stock</summary>
                   <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,1fr)_auto] lg:items-end">
                     <div>
                       <p className="text-sm font-semibold text-red-950">
                         Stock masivo
-                      </p>
-                      <p className="mt-1 text-xs leading-5 text-red-800/80">
-                        Saca del catalogo publico una carpeta, una medida o
-                        todos los cuadros en una sola operacion.
                       </p>
                     </div>
 
@@ -1181,211 +1215,51 @@ export function AdminClient() {
                       </button>
                     </div>
                   </div>
-                </div>
+                </details>
 
-                <div className="grid gap-3 lg:grid-cols-[1fr_auto] lg:items-end">
-                  <label className="space-y-2 text-sm font-semibold text-neutral-700">
-                    Buscar cuadro
-                    <input
-                      value={search}
-                      onChange={(event) => setSearch(event.target.value)}
-                      placeholder="Codigo, nombre, medida o categoria"
-                      className="h-12 w-full border border-neutral-300 px-3 text-base text-neutral-950 outline-none transition focus:border-neutral-950"
-                    />
+                {focusedProductCode ? <div className="admin-notice" role="status">
+                  <span>Cuadro {focusedProductCode}</span>
+                  <Link href="/admin/stock" className="font-semibold underline">Ver todo el stock</Link>
+                </div> : null}
+                <div className="admin-tools">
+                  <label className="admin-field admin-field-search">Buscar cuadro
+                    <input value={focusedProductCode || search} disabled={orderMode || Boolean(focusedProductCode)} onChange={(event) => setSearch(event.target.value)}
+                      placeholder="Codigo, nombre o medida" />
                   </label>
-                  <div className="flex flex-wrap gap-2">
-                    {[
-                      [allStockStates, "Todos"],
-                      ["stock", "En stock"],
-                      ["sin-stock", "Sin stock"],
-                    ].map(([id, label]) => {
-                      const active = stockState === id;
-
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => setStockState(id)}
-                          className={`h-11 border px-4 text-sm font-semibold transition ${
-                            active
-                              ? "border-neutral-950 bg-neutral-950 text-white"
-                              : "border-neutral-300 bg-white text-neutral-700 hover:border-neutral-950"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
+                  <div className="admin-segmented" role="group" aria-label="Filtrar por stock">
+                    {[[allStockStates, "Todos"], ["stock", "En stock"], ["sin-stock", "Sin stock"]].map(([id, label]) =>
+                      <button key={id} type="button" disabled={orderMode || Boolean(focusedProductCode)} aria-pressed={stockState === id} onClick={() => setStockState(id)}>{label}</button>)}
                   </div>
                 </div>
 
-                <div>
-                  <div className="mb-2 flex items-center justify-between gap-3">
-                    <p className="text-xs font-semibold uppercase text-neutral-500">
-                      Carpetas por medidas
-                    </p>
-                    {activeFolder ? (
-                      <p className="hidden text-xs text-neutral-500 sm:block">
-                        {activeFolder.description}
-                      </p>
-                    ) : null}
-                  </div>
-
-                  <div
-                    role="group"
-                    aria-label="Filtrar stock por carpeta de medidas"
-                    className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setFolder(allFolders)}
-                      className={`min-h-18 min-w-0 border px-2.5 py-2 text-left transition sm:px-3 ${
-                        folder === allFolders
-                          ? "border-neutral-950 bg-neutral-950 text-white"
-                          : "border-neutral-300 bg-white text-neutral-950 hover:border-neutral-950"
-                      }`}
-                    >
-                      <span className="block text-[10px] font-semibold uppercase tracking-wide text-current opacity-65 sm:text-[11px]">
-                        Todas
-                      </span>
-                      <span
-                        className={`mt-1 block text-xs font-semibold ${
-                          folder === allFolders
-                            ? "text-neutral-200"
-                            : "text-neutral-500"
-                        }`}
-                      >
-                        Todo el catalogo
-                      </span>
+                <div className="admin-folder-grid" role="group" aria-label="Carpetas de stock">
+                  <button type="button" className="admin-folder-button admin-folder-all" aria-label="Todas las carpetas"
+                    aria-pressed={folder === allFolders} disabled={orderMode || Boolean(focusedProductCode)} onClick={() => setFolder(allFolders)}>
+                    <span className="admin-folder-title"><BsArchive aria-hidden="true" />Todas las carpetas</span>
+                    <span className="admin-folder-measures">Todo el catalogo</span>
+                    <span className="admin-folder-count">{productsWithLocalStock.length} cuadros</span>
+                  </button>
+                  {productFolders.map((item) => (
+                    <button key={item.id} type="button" className="admin-folder-button" aria-label={item.label}
+                      aria-pressed={folder === item.id} disabled={orderMode || Boolean(focusedProductCode)} onClick={() => setFolder(item.id)}>
+                      <span className="admin-folder-title"><BsFolder2Open aria-hidden="true" />{item.label}</span>
+                      <span className="admin-folder-measures">{item.measures.map((measure) => measure.label).join(" / ")}</span>
+                      <span className="admin-folder-count">{productsWithLocalStock.filter((product) => product.folderId === item.id).length} cuadros</span>
                     </button>
-
-                    {productFolders.map((item) => {
-                      const active = folder === item.id;
-                      const highlighted = isCatalogHighlightActive(
-                        "folder",
-                        item.id,
-                      );
-                      const highlightKey = getHighlightKey("folder", item.id);
-
-                      return (
-                        <div
-                          key={item.id}
-                          className={`flex min-h-18 min-w-0 flex-col border transition ${
-                            active
-                              ? "border-neutral-950 bg-neutral-950 text-white"
-                              : "border-neutral-300 bg-white text-neutral-950 hover:border-neutral-950"
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => setFolder(item.id)}
-                            className="flex-1 px-2.5 py-2 text-left sm:px-3"
-                          >
-                            <span
-                              className={`block text-[10px] font-semibold uppercase tracking-wide sm:text-[11px] ${
-                                active ? "text-neutral-300" : "text-neutral-400"
-                              }`}
-                            >
-                              {item.label}
-                            </span>
-                          </button>
-                          <div className="flex flex-wrap gap-1 border-t border-current/15 p-2">
-                            {item.measures.map((measureOption) => {
-                              const measureHighlighted =
-                                isCatalogHighlightActive(
-                                  "measure",
-                                  measureOption.code,
-                                );
-                              const measureHighlightKey = getHighlightKey(
-                                "measure",
-                                measureOption.code,
-                              );
-
-                              return (
-                                <button
-                                  key={measureOption.code}
-                                  type="button"
-                                  title={
-                                    measureHighlighted
-                                      ? `Quitar ${measureOption.label} de Lo mas vendido`
-                                      : `Marcar ${measureOption.label} como Lo mas vendido`
-                                  }
-                                  aria-pressed={measureHighlighted}
-                                  disabled={
-                                    updatingHighlightKey ===
-                                    measureHighlightKey
-                                  }
-                                  onClick={() => {
-                                    void handleCatalogHighlightChange(
-                                      "measure",
-                                      measureOption.code,
-                                    );
-                                  }}
-                                  className={`inline-flex min-w-0 items-center gap-1.5 border px-1.5 py-1 leading-none shadow-sm transition disabled:cursor-wait disabled:opacity-60 ${
-                                    measureHighlighted
-                                      ? "border-[#9A6D32] bg-[#7E5E35] text-white shadow-[0_0_0_2px_rgba(126,94,53,0.18)]"
-                                      : active
-                                        ? "border-white/30 bg-white/10 text-white hover:bg-white/20"
-                                        : "border-neutral-300 bg-neutral-50 text-neutral-700 hover:border-[#7E5E35]"
-                                  }`}
-                                >
-                                  {measureHighlighted ? (
-                                    <BsStarFill className="shrink-0" />
-                                  ) : (
-                                    <BsStar className="shrink-0" />
-                                  )}
-                                  <span className="text-[9px] font-semibold opacity-70">
-                                    {measureOption.label}
-                                  </span>
-                                  <span className="truncate text-[10px] font-semibold">
-                                    {measureOption.size}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                          <button
-                            type="button"
-                            title={
-                              highlighted
-                                ? "Quitar de Lo mas vendido"
-                                : "Marcar carpeta como Lo mas vendido"
-                            }
-                            aria-pressed={highlighted}
-                            disabled={updatingHighlightKey === highlightKey}
-                            onClick={() => {
-                              void handleCatalogHighlightChange(
-                                "folder",
-                                item.id,
-                              );
-                            }}
-                            className={`flex h-8 items-center justify-center gap-1.5 border-t px-2 text-[10px] font-semibold uppercase transition disabled:cursor-wait disabled:opacity-60 ${
-                              highlighted
-                                ? "border-[#7E5E35] bg-[#7E5E35] text-white"
-                                : active
-                                  ? "border-white/20 bg-white/10 text-white hover:bg-white/20"
-                                  : "border-neutral-200 bg-neutral-50 text-neutral-600 hover:bg-[#7E5E35]/10 hover:text-[#5F4627]"
-                            }`}
-                          >
-                            {highlighted ? <BsStarFill /> : <BsStar />}
-                            {updatingHighlightKey === highlightKey
-                              ? "Guardando"
-                              : "Toda la carpeta"}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  ))}
                 </div>
 
-                <div className="flex flex-col gap-3 border border-neutral-200 bg-neutral-50 p-3 sm:flex-row sm:items-center sm:justify-between">
+                <div
+                  role="region"
+                  aria-label="Organizacion del catalogo"
+                  className={`flex flex-col gap-3 border border-neutral-200 bg-neutral-50 p-3 sm:flex-row sm:items-center sm:justify-between ${orderMode ? "sticky top-0 z-40 shadow-md" : ""}`}
+                >
                   <div>
                     <p className="text-sm font-semibold text-neutral-950">
-                      Orden manual del catalogo
+                      Organizacion del catalogo
                     </p>
                     <p className="mt-1 text-xs leading-5 text-neutral-500">
-                      Ordena los cuadros visibles y guardalos para que se vean
-                      asi en el catalogo.
+                      {productOrderDirty ? "Orden pendiente de guardar" : "Orden y tematicas por medida"}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -1393,18 +1267,27 @@ export function AdminClient() {
                       <>
                         <button
                           type="button"
+                          onClick={undoProductOrder}
+                          disabled={productOrderHistory.length === 0 || savingProductOrder || draggedProducts.length > 0}
+                          title="Deshacer el ultimo movimiento"
+                          className="inline-flex h-10 items-center gap-2 border border-[#7E5E35] bg-white px-4 text-sm font-semibold text-[#5F4627] transition hover:bg-[#7E5E35]/10 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <BsArrowCounterclockwise /> Deshacer
+                        </button>
+                        <button
+                          type="button"
                           onClick={cancelProductOrderMode}
-                          disabled={savingProductOrder}
+                          disabled={savingProductOrder || themes.saving}
                           className="h-10 border border-neutral-300 bg-white px-4 text-sm font-semibold text-neutral-700 transition hover:border-neutral-950 disabled:cursor-not-allowed disabled:text-neutral-300"
                         >
-                          Cancelar
+                          {productOrderDirty ? "Descartar orden" : "Cerrar"}
                         </button>
                         <button
                           type="button"
                           onClick={() => {
                             void handleSaveProductOrder();
                           }}
-                          disabled={savingProductOrder}
+                          disabled={savingProductOrder || themes.saving}
                           className="h-10 bg-neutral-950 px-4 text-sm font-semibold text-white transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:bg-neutral-300"
                         >
                           {savingProductOrder ? "Guardando..." : "Guardar orden"}
@@ -1414,20 +1297,32 @@ export function AdminClient() {
                       <button
                         type="button"
                         onClick={startProductOrderMode}
-                        disabled={filteredProducts.length < 2}
+                        disabled={filteredProducts.length === 0 || Boolean(focusedProductCode)}
                         className="h-10 border border-neutral-950 bg-white px-4 text-sm font-semibold text-neutral-950 transition hover:bg-neutral-950 hover:text-white disabled:cursor-not-allowed disabled:border-neutral-300 disabled:text-neutral-300"
                       >
-                        Ordenar visible
+                        Organizar cuadros
                       </button>
                     )}
                   </div>
                 </div>
 
+                {themes.loading ? <p role="status" className="py-3 text-sm">Cargando tematicas...</p> : null}
+                {themes.error ? <div role="alert" className="flex flex-wrap items-center gap-3 border border-red-200 bg-red-50 p-3 text-sm text-red-900">
+                  <span>{themes.error}</span><button type="button" className="underline" disabled={themes.saving} onClick={themes.reload}>Recargar tematicas</button>
+                </div> : null}
                 {orderMode ? (
                   <DndContext
                     sensors={dragSensors}
                     collisionDetection={closestCenter}
                     onDragEnd={handleProductDragEnd}
+                    onDragStart={({ active }) => {
+                      const product = orderingProducts.find((item) => item.code === String(active.id));
+                      if (!product) return;
+                      setDraggedProducts(selectedOrderCodes.includes(product.code)
+                        ? orderingProducts.filter((item) => item.measureCode === product.measureCode && selectedOrderCodes.includes(item.code))
+                        : [product]);
+                    }}
+                    onDragCancel={() => setDraggedProducts([])}
                   >
                     <div className="grid gap-8">
                       {visibleAdminProductSections.map((section) => (
@@ -1437,6 +1332,17 @@ export function AdminClient() {
                             folderLabel={section.folderLabel}
                             label={section.measure.label}
                             size={section.measure.size}
+                          />
+                          <AdminThemeControls
+                            products={section.products}
+                            selectedCodes={selectedOrderCodes.filter((code) => section.products.some((product) => product.code === code))}
+                            onSelect={(codes) => setSelectedOrderCodes((current) => [
+                              ...current.filter((code) => !section.products.some((product) => product.code === code)), ...codes,
+                            ])}
+                            onMove={(position) => moveSelectedGroup(section.measure.code, position)}
+                            data={themes.organization[section.measure.code] ?? emptyMeasureOrganization}
+                            onSave={(next) => themes.save(section.measure.code, next)}
+                            disabled={themes.loading || themes.saving || savingProductOrder}
                           />
                           <SortableContext
                             items={section.products.map(
@@ -1449,6 +1355,12 @@ export function AdminClient() {
                                 <SortableAdminProductCard
                                   key={product.id}
                                   product={product}
+                                  selected={selectedOrderCodes.includes(product.code)}
+                                  inDraggedGroup={draggedProducts.some((item) => item.code === product.code)}
+                                  onSelect={() => setSelectedOrderCodes((current) => current.includes(product.code)
+                                    ? current.filter((code) => code !== product.code) : [...current, product.code])}
+                                  organizationDisabled={savingProductOrder || themes.saving}
+                                  themeName={themes.organization[product.measureCode]?.themes.find((theme) => theme.id === themes.organization[product.measureCode]?.assignments[product.code])?.name}
                                   stockQuantity={stockQuantities[product.id] ?? (product.available ? 1 : 0)}
                                   stockDisabled={stockLoading || stockSaving || Boolean(stockError) || bulkStockAction !== ""}
                                   onStockQuantityChange={(quantity) => runStockAction(() => setProductStockQuantity(product.id, quantity))}
@@ -1495,6 +1407,23 @@ export function AdminClient() {
                         </section>
                       ))}
                     </div>
+                    <DragOverlay dropAnimation={null}>
+                      {draggedProducts.length > 0 ? (
+                        <div data-dragged-product-group className="pointer-events-none relative w-full max-w-52 pt-3 pr-3">
+                          {draggedProducts.length > 2 ? <div className="absolute inset-0 bottom-5 left-5 rounded border-2 border-[#7E5E35] bg-[#ded2c2]" /> : null}
+                          {draggedProducts.length > 1 ? <div className="absolute inset-0 top-1 right-1 bottom-2 left-2 rounded border-2 border-[#7E5E35] bg-[#eee7dc]" /> : null}
+                          <div className="relative rounded border-2 border-[#7E5E35] bg-white p-2 shadow-xl">
+                            <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-[#5F4627]"><BsArrowsMove />{draggedProducts.length} {draggedProducts.length === 1 ? "cuadro" : "cuadros"}</div>
+                            <div className="grid grid-cols-2 gap-1">
+                              {draggedProducts.slice(0, 4).map((product) => (
+                                <div key={product.code} className="min-w-0"><FramePreview product={product} /></div>
+                              ))}
+                            </div>
+                            {draggedProducts.length > 4 ? <p className="mt-1 text-center text-sm">+{draggedProducts.length - 4}</p> : null}
+                          </div>
+                        </div>
+                      ) : null}
+                    </DragOverlay>
                   </DndContext>
                 ) : (
                   <div className="grid gap-8">
@@ -1506,8 +1435,13 @@ export function AdminClient() {
                           label={section.measure.label}
                           size={section.measure.size}
                         />
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                          {section.products.map((product) => (
+                        {groupProductsByTheme(section.products, themes.organization[section.measure.code]).map((group) => (
+                          <section key={group.id} className="admin-theme-section" aria-label={`${section.measure.label}: ${group.name}`}>
+                            {!themes.loading && !themes.error ? <div className="admin-theme-divider">
+                              <h3>{group.name}</h3><span>{group.products.length} cuadros</span>
+                            </div> : null}
+                            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                          {group.products.map((product) => (
                             <AdminProductCard
                               key={product.id}
                               product={product}
@@ -1548,7 +1482,9 @@ export function AdminClient() {
                               }
                             />
                           ))}
-                        </div>
+                            </div>
+                          </section>
+                        ))}
                       </section>
                     ))}
                   </div>
@@ -1557,23 +1493,46 @@ export function AdminClient() {
                 {visibleAdminProducts.length === 0 ? (
                   <div className="border border-dashed border-neutral-300 px-6 py-10 text-center">
                     <p className="text-sm font-medium text-neutral-500">
-                      No hay cuadros con esos filtros.
+                      {focusedProductCode ? "Este cuadro ya no figura en el catalogo." : "No hay cuadros con esos filtros."}
                     </p>
                   </div>
                 ) : null}
               </>
-            ) : (
+            ) : adminView === "catalogo" ? (
               <section>
-                <div className="mb-3 flex items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-semibold uppercase text-neutral-500">
-                      Supabase
-                    </p>
-                    <h2 className="text-xl font-semibold">Pedidos recibidos</h2>
+                <div className="admin-catalog-heading"><h2>Lo mas vendido</h2><BsStar className="text-[#76583b]" aria-hidden="true" /></div>
+                {productFolders.map((item) => (
+                  <div key={item.id} className="admin-highlight-row">
+                    <div><h3>{item.label}</h3>
+                      <label className="admin-check"><input type="checkbox"
+                        checked={isCatalogHighlightActive("folder", item.id)}
+                        disabled={updatingHighlightKey !== ""}
+                        onChange={() => void handleCatalogHighlightChange("folder", item.id)} />Destacar carpeta</label>
+                    </div>
+                    <div className="admin-highlight-measures">
+                      {item.measures.map((measure) => <label key={measure.code} className="admin-check"><input type="checkbox"
+                        checked={isCatalogHighlightActive("measure", measure.code)}
+                        disabled={updatingHighlightKey !== ""}
+                        onChange={() => void handleCatalogHighlightChange("measure", measure.code)} />
+                        <span>{measure.label} <small>{measure.size}</small></span>
+                      </label>)}
+                    </div>
                   </div>
-                  <p className="text-sm font-semibold text-neutral-500">
-                    {orders.length} registros
-                  </p>
+                ))}
+              </section>
+            ) : (
+              <section className="space-y-5">
+                <div className="admin-tools">
+                  <label className="admin-field admin-field-search">Buscar pedido
+                    <input value={orderSearch} onChange={(event) => setOrderSearch(event.target.value)} placeholder="Cliente, empresa, telefono o codigo" />
+                  </label>
+                  <label className="admin-field">Estado
+                    <select aria-label="Estado" value={orderStatus} onChange={(event) => setOrderStatus(event.target.value)}>
+                      <option value="todos">Todos los estados</option>
+                      {orderStatuses.map((status) => <option key={status.id} value={status.id}>{status.label}</option>)}
+                    </select>
+                  </label>
+                  <span className="pb-3 text-sm text-neutral-500">{filteredOrders.length} pedidos</span>
                 </div>
 
                 {ordersError ? (
@@ -1584,9 +1543,9 @@ export function AdminClient() {
                   </div>
                 ) : null}
 
-                {orders.length > 0 ? (
+                {ordersLoading ? <div className="admin-section-loading" role="status"><span className="admin-spinner" aria-hidden="true" />Cargando pedidos...</div> : filteredOrders.length > 0 ? (
                   <div className="grid gap-3 lg:grid-cols-2">
-                    {orders.map((order) => (
+                    {filteredOrders.map((order) => (
                       <AdminOrderCard
                         key={order.id}
                         order={order}
@@ -1605,12 +1564,13 @@ export function AdminClient() {
                 ) : (
                   <div className="border border-dashed border-neutral-300 px-6 py-8 text-center">
                     <p className="text-sm font-medium text-neutral-500">
-                      Todavia no hay pedidos recibidos.
+                      {orders.length ? "No hay pedidos con esos filtros." : "Todavia no hay pedidos recibidos."}
                     </p>
                   </div>
                 )}
               </section>
             )}
+            </div>
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
@@ -1670,6 +1630,7 @@ export function AdminClient() {
 }
 
 type AddProductPanelProps = {
+  onImageChange: (file: File | null) => void;
   adding: boolean;
   comparing: boolean;
   onCancelImageCheck?: () => void;
@@ -1684,6 +1645,7 @@ type AddProductPanelProps = {
 };
 
 function AddProductPanel({
+  onImageChange,
   adding,
   comparing,
   onCancelImageCheck,
@@ -1699,23 +1661,7 @@ function AddProductPanel({
   const defaultPrices = defaultPricesByMeasureCode[measureCode];
 
   return (
-    <section className="border border-neutral-200 bg-neutral-50 p-3">
-      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-        <div>
-          <p className="text-xs font-semibold uppercase text-neutral-500">
-            Catalogo
-          </p>
-          <h2 className="text-lg font-semibold">Agregar item</h2>
-        </div>
-        <button
-          type="button"
-          onClick={() => onOpenChange(!open)}
-          disabled={adding}
-          className="h-10 border border-neutral-950 bg-white px-4 text-sm font-semibold text-neutral-950 transition hover:bg-neutral-950 hover:text-white"
-        >
-          {open ? "Cerrar" : "Agregar item"}
-        </button>
-      </div>
+    <>
 
       {open ? (
         <div
@@ -1761,6 +1707,7 @@ function AddProductPanel({
                   <input
                     name="image"
                     type="file"
+                    onChange={(event) => onImageChange(event.target.files?.[0] ?? null)}
                     accept="image/jpeg,image/png,image/webp"
                     required
                     className="block w-full border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-700 file:mr-3 file:border-0 file:bg-neutral-950 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-white"
@@ -1873,7 +1820,7 @@ function AddProductPanel({
           </form>
         </div>
       ) : null}
-    </section>
+    </>
   );
 }
 
@@ -2307,11 +2254,9 @@ function AdminOrderCard({
 
 function SummaryBox({ label, value }: SummaryBoxProps) {
   return (
-    <div className="border border-neutral-200 p-3">
-      <p className="text-xs font-semibold uppercase text-neutral-500">
-        {label}
-      </p>
-      <p className="mt-1 text-2xl font-semibold tracking-tight">{value}</p>
+    <div className="admin-stat">
+      <p>{label}</p>
+      <strong>{value}</strong>
     </div>
   );
 }
@@ -2388,7 +2333,13 @@ type AdminProductCardProps = {
   dragCardProps?: React.HTMLAttributes<HTMLElement>;
 };
 
-function SortableAdminProductCard(props: AdminProductCardProps) {
+function SortableAdminProductCard(props: AdminProductCardProps & {
+  selected: boolean;
+  inDraggedGroup: boolean;
+  onSelect: () => void;
+  organizationDisabled: boolean;
+  themeName?: string;
+}) {
   const {
     attributes,
     listeners,
@@ -2398,6 +2349,7 @@ function SortableAdminProductCard(props: AdminProductCardProps) {
     isDragging,
   } = useSortable({
     id: props.product.code,
+    disabled: props.organizationDisabled,
   });
   const style: CSSProperties = {
     transform: CSS.Transform.toString(transform),
@@ -2406,15 +2358,22 @@ function SortableAdminProductCard(props: AdminProductCardProps) {
   };
 
   return (
-    <div ref={setNodeRef} style={style}>
-      <AdminProductCard
-        {...props}
-        dragging={isDragging}
-        dragCardProps={{
-          ...attributes,
-          ...listeners,
-        }}
-      />
+    <div ref={setNodeRef} style={style} className={`min-w-0 overflow-hidden rounded border-2 bg-white ${props.selected ? "border-[#7E5E35] ring-2 ring-[#7E5E35]/20" : "border-neutral-200"} ${isDragging ? "opacity-0" : props.inDraggedGroup ? "opacity-20" : ""}`}>
+      <div className="flex items-center justify-between gap-2 border-b border-neutral-200 px-2 py-1">
+        <label className="flex min-w-0 cursor-pointer items-center gap-2 py-2 text-sm font-semibold">
+          <input type="checkbox" checked={props.selected} onChange={props.onSelect} disabled={props.organizationDisabled}
+            aria-label={`Seleccionar ${props.product.code}`} className="h-4 w-4 shrink-0 accent-[#7E5E35]" />
+          <span className="break-all">{props.product.code}</span>
+        </label>
+        <button type="button" {...attributes} {...listeners} disabled={props.organizationDisabled}
+          title={props.selected ? "Arrastrar seleccion de esta medida" : "Arrastrar cuadro"} aria-label={`Mover ${props.product.code}`}
+          className="grid h-10 w-10 shrink-0 touch-none place-items-center rounded border border-neutral-300 text-[#5F4627]"><BsArrowsMove /></button>
+      </div>
+      <button type="button" {...attributes} {...listeners} className="block w-full cursor-grab p-2 active:cursor-grabbing" onClick={props.onSelect} disabled={props.organizationDisabled}
+        aria-label={`Seleccionar imagen ${props.product.code}`} aria-pressed={props.selected}>
+        <FramePreview product={props.product} />
+      </button>
+      <p className="break-words px-3 pb-3 text-sm text-neutral-600">{props.themeName ?? "Sin tematica"}</p>
     </div>
   );
 }

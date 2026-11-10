@@ -460,41 +460,51 @@ export function useLocalStock({ admin = false }: { admin?: boolean } = {}) {
   };
 }
 
-export function useFinishedOrders() {
+export function useFinishedOrders(enabled = true) {
   const [orders, setOrders] = useState<CustomerOrder[]>([]);
   const [ordersError, setOrdersError] = useState("");
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersLoaded, setOrdersLoaded] = useState(false);
   const [deletingOrderId, setDeletingOrderId] = useState("");
   const [updatingOrderId, setUpdatingOrderId] = useState("");
 
   useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    let requestId = 0;
     async function refreshOrders() {
+      const id = ++requestId;
+      setOrdersLoading(true);
+      try {
       const response = await fetch("/api/admin/orders", {
         cache: "no-store",
+        signal: controller.signal,
         headers: {
           "x-mava-admin-key": getStoredAdminKey(),
         },
       });
 
-      if (!response.ok) {
-        setOrdersError(
-          await getApiErrorMessage(response, "No se pudieron cargar pedidos"),
-        );
-        setOrders([]);
-        return;
-      }
+      if (!response.ok) throw new Error(await getApiErrorMessage(response, "No se pudieron cargar pedidos"));
 
       const data = (await response.json()) as OrdersResponse;
+      if (controller.signal.aborted || id !== requestId) return;
       setOrdersError("");
       setOrders(Array.isArray(data.orders) ? data.orders : []);
+      } catch (error) {
+        if (!controller.signal.aborted && id === requestId) setOrdersError(error instanceof Error ? error.message : "No se pudieron cargar pedidos");
+      } finally {
+        if (!controller.signal.aborted && id === requestId) { setOrdersLoading(false); setOrdersLoaded(true); }
+      }
     }
 
     refreshOrders();
     window.addEventListener(ordersChangeEvent, refreshOrders);
 
     return () => {
+      controller.abort();
       window.removeEventListener(ordersChangeEvent, refreshOrders);
     };
-  }, []);
+  }, [enabled]);
 
   const updateOrderStatus = useCallback(
     async (id: string, status: OrderStatus) => {
@@ -570,6 +580,7 @@ export function useFinishedOrders() {
     deletingOrderId,
     orders,
     ordersError,
+    ordersLoading: enabled && (ordersLoading || !ordersLoaded),
     updateOrderStatus,
     updatingOrderId,
   };

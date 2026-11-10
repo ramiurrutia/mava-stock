@@ -101,13 +101,20 @@ export async function checkSimilarProductImage(
   let failed = 0;
   let checked = 0;
   let cursor = 0;
+  const productsByUrl = new Map<string, Product[]>();
+  for (const product of products) {
+    const group = productsByUrl.get(product.image.src) ?? [];
+    group.push(product);
+    productsByUrl.set(product.image.src, group);
+  }
+  const groups = Array.from(productsByUrl.entries());
   onProgress(0, products.length);
-  // Bound image decoding and network concurrency; never scan on catalog page load.
+  // A shared image is decoded once, even if it is sold in several sizes.
   async function worker() {
-    while (cursor < products.length) {
+    let processed = 0;
+    while (cursor < groups.length) {
       signal.throwIfAborted();
-      const product = products[cursor++];
-      const url = product.image.src;
+      const [url, group] = groups[cursor++];
       try {
         const cached = fingerprints.get(url);
         const value = cached && cached.expires > Date.now()
@@ -116,20 +123,27 @@ export async function checkSimilarProductImage(
         fingerprints.set(url, { value, expires: cached?.expires && cached.expires > Date.now()
           ? cached.expires : Date.now() + cacheLifetime });
         const difference = imageDifference(uploaded, value);
-        if (difference <= similarImageThreshold) matches.push({ code: product.code, difference });
+        if (difference <= similarImageThreshold) {
+          matches.push(...group.map((product) => ({ code: product.code, difference })));
+        }
       } catch {
         signal.throwIfAborted();
-        failed++;
+        failed += group.length;
       }
-      checked++;
-      if (checked % 10 === 0 || checked === products.length) onProgress(checked, products.length);
+      const previousChecked = checked;
+      checked += group.length;
+      if (Math.floor(checked / 10) !== Math.floor(previousChecked / 10) || checked === products.length) onProgress(checked, products.length);
+      // Cached catalogs can otherwise occupy the main thread in one long loop.
+      if (++processed % 32 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
   }
   try {
-    await Promise.all(Array.from({ length: Math.min(4, products.length) }, worker));
+    const results = await Promise.allSettled(Array.from({ length: Math.min(6, groups.length) }, worker));
+    const rejected = results.find((result) => result.status === "rejected");
+    if (rejected?.status === "rejected") throw rejected.reason;
   } finally {
     saveCache(new Set(products.map((product) => product.image.src)));
   }
   signal.throwIfAborted();
-  return { matches: matches.sort((a, b) => a.difference - b.difference), failed };
+  return { matches: matches.sort((a, b) => a.difference - b.difference || a.code.localeCompare(b.code)), failed };
 }
