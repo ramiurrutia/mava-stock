@@ -1,5 +1,7 @@
 "use client";
 
+import { OutletGallery } from "@/components/OutletGallery";
+
 import {
   closestCenter,
   DndContext,
@@ -80,7 +82,7 @@ const allFolders = "todas";
 const adminScrollPositionKey = "mava-admin-scroll-position";
 const recentlyAddedProductCodeKey = "mava-recently-added-product-code";
 const recentlyAddedDurationMs = 24 * 60 * 60 * 1000;
-type AdminView = "stock" | "pedidos" | "catalogo";
+type AdminView = "stock" | "pedidos" | "catalogo" | "outlet";
 type NewProductPriceMode = "base" | "blanco" | "arpillera" | "ambos";
 type BulkStockTarget =
   | `folder:${ProductFolderId}`
@@ -222,7 +224,7 @@ export function AdminClient({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const focusedProductCode = pathname === "/admin/stock" ? searchParams.get("cuadro")?.trim().toUpperCase() ?? "" : "";
-  const adminView: AdminView = pathname === "/admin/pedidos" ? "pedidos" : pathname === "/admin/catalogo" ? "catalogo" : "stock";
+  const adminView: AdminView = pathname === "/admin/outlet" ? "outlet" : pathname === "/admin/pedidos" ? "pedidos" : pathname === "/admin/catalogo" ? "catalogo" : "stock";
   const { checkingAdmin, isAdmin, loginAdmin, logoutAdmin } = useAdminMode();
   const {
     deductOrderStock,
@@ -1069,11 +1071,12 @@ export function AdminClient({ children }: { children: ReactNode }) {
           <div className="space-y-5">
             <header className="admin-page-heading">
               <div><p className="admin-eyebrow">MAVA / Administracion</p>
-                <h1>{adminView === "stock" ? "Inventario" : adminView === "pedidos" ? "Pedidos" : "Catalogo"}</h1>
+                <h1>{adminView === "stock" ? "Inventario" : adminView === "pedidos" ? "Pedidos" : adminView === "outlet" ? "Outlet" : "Catalogo"}</h1>
               </div>
               {adminView === "stock" ? <button type="button" className="admin-button admin-button-primary"
                 disabled={orderMode || addingProduct} onClick={() => setAddProductOpen(true)}><BsPlusLg /> Nuevo cuadro</button> : null}
               {adminView === "catalogo" ? <Link href="/" target="_blank" className="admin-button">Ver catalogo publico</Link> : null}
+              {adminView === "outlet" ? <Link href="/outlet" target="_blank" rel="noopener noreferrer" className="admin-button">Ver Outlet</Link> : null}
             </header>
 
             {actionError ? (
@@ -1498,7 +1501,7 @@ export function AdminClient({ children }: { children: ReactNode }) {
                   </div>
                 ) : null}
               </>
-            ) : adminView === "catalogo" ? (
+            ) : adminView === "outlet" ? <OutletGallery admin /> : adminView === "catalogo" ? (
               <section>
                 <div className="admin-catalog-heading"><h2>Lo mas vendido</h2><BsStar className="text-[#76583b]" aria-hidden="true" /></div>
                 {productFolders.map((item) => (

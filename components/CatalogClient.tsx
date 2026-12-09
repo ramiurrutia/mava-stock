@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
+import { BsArrowRight, BsTag } from "react-icons/bs";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ProductGrid } from "@/components/ProductGrid";
 import { useCatalogOrganization } from "@/components/useCatalogOrganization";
@@ -570,6 +571,14 @@ export function CatalogClient({
                   </article>
                 );
               })}
+              <Link
+                href="/outlet"
+                className="group grid min-h-24 grid-cols-[1.5rem_1fr_1.5rem] items-center gap-3 border border-neutral-300 bg-white px-5 py-6 text-[#654b32] shadow-sm transition duration-200 hover:border-[#7E5E35] hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7E5E35] sm:col-span-2 sm:px-8"
+              >
+                <BsTag aria-hidden="true" className="h-6 w-6" />
+                <span className="text-center text-lg font-semibold text-neutral-950">Outlet</span>
+                <BsArrowRight aria-hidden="true" className="h-5 w-5 transition-transform group-hover:translate-x-1 motion-reduce:transform-none" />
+              </Link>
             </div>
           </section>
         ) : (

@@ -2,12 +2,13 @@
 
 import Image from "next/image";
 import Link, { useLinkStatus } from "next/link";
-import { BsBoxSeam, BsReceipt, BsGrid, BsBoxArrowUpRight, BsPrinter, BsBoxArrowLeft } from "react-icons/bs";
+import { BsBoxSeam, BsReceipt, BsGrid, BsTag, BsBoxArrowUpRight, BsPrinter, BsBoxArrowLeft } from "react-icons/bs";
 
 const sections = [
   { id: "stock", label: "Stock", Icon: BsBoxSeam },
   { id: "pedidos", label: "Pedidos", Icon: BsReceipt },
   { id: "catalogo", label: "Catalogo", Icon: BsGrid },
+  { id: "outlet", label: "Outlet", Icon: BsTag },
 ] as const;
 
 function NavigationPending() {
